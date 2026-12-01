@@ -1,0 +1,221 @@
+--- a/salvium_libwallet2_api_c/src/main/cpp/wallet2_api_c.cpp
++++ b/salvium_libwallet2_api_c/src/main/cpp/wallet2_api_c.cpp
+@@ -1801,7 +1801,8 @@
+                                              "SAL1", false /* is_return */,
+                                              PendingTransaction_Priority_fromInt(pendingTransactionPriority),
+                                              subaddr_account,
+-                                             subaddr_indices
++                                             subaddr_indices,
++                                             preferred_inputs
+                                              );
+     DEBUG_END()
+ }
+@@ -1838,7 +1839,7 @@
+                                      optAmount, mixin_count,
+                                      "SAL1", false /* is_return */,
+                                      PendingTransaction_Priority_fromInt(pendingTransactionPriority),
+-                                     subaddr_account, subaddr_indices);
++                                     subaddr_account, subaddr_indices, preferred_inputs);
+     DEBUG_END()
+ }
+ 
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -2304,8 +2304,6 @@
+             // }
+             std::vector<crypto::key_image> preferred_input_list;
+             if (!preferred_inputs.empty()) {
+-              LOG_ERROR("not empty");
+-
+               for (const auto &public_key : preferred_inputs) {
+                 crypto::key_image keyImage;
+                 bool r = epee::string_tools::hex_to_pod(public_key, keyImage);
+@@ -2331,24 +2329,7 @@
+                 }
+ 
+                 preferred_input_list.push_back(keyImage);
+-            }
+-                LOG_ERROR("not empty");
+-
+-                boost::shared_lock<boost::shared_mutex> transfers_lock(m_wallet->m_transfers_mutex);
+-                for (size_t i = 0; i < m_wallet->get_num_transfer_details(); ++i) {
+-                    const tools::wallet2::transfer_details &td = m_wallet->get_transfer_details(i);
+-                    LOG_ERROR("COIN: " << i << ": " << td.amount() << "; "<<td.m_spent << ";" << td.m_frozen << ";" << m_wallet->frozen(td));
+-                    if (td.m_spent) continue;
+-                    LOG_ERROR("is frozen");
+-                    if (!td.m_frozen) {
+-                        LOG_ERROR("isn't:");
+-                        LOG_ERROR("hash: " << td.m_key_image << "; " << td.amount());
+-                        preferred_input_list.push_back(td.m_key_image);
+-                    }
+-                }
+-            }
+-            for (const auto &de : preferred_input_list) {
+-                LOG_ERROR("preferred input: " << de);
++              }
+             }
+             if (error) {
+                 break;
+--- a/salvium/src/wallet/tx_builder.cpp
++++ b/salvium/src/wallet/tx_builder.cpp
+@@ -577,7 +577,8 @@
+     const uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+     wallet2::unique_index_container subtract_fee_from_outputs,
+-    const std::uint64_t top_block_index)
++    const std::uint64_t top_block_index,
++    const std::vector<crypto::key_image> &preferred_key_images)
+ {
+     // Make sure all destinations have the SAME asset_type
+     std::string asset_type = dsts[0].asset_type;
+@@ -590,6 +591,17 @@
+     wallet2::transfer_container unused_transfers;
+     w.get_transfers(unused_transfers, asset_type);
+ 
++    // coin control: with a selection, only the selected coins may become inputs
++    if (!preferred_key_images.empty())
++    {
++        tools::for_all_in_vector_erase_no_preserve_order_if(unused_transfers,
++            [&preferred_key_images](const wallet2::transfer_details &td) -> bool {
++                return std::find(preferred_key_images.cbegin(), preferred_key_images.cend(), td.m_key_image)
++                    == preferred_key_images.cend();
++            }
++        );
++    }
++
+     std::vector<carrot::CarrotTransactionProposalV1> tx_proposals;
+     tx_proposals.reserve(dsts.size() / (carrot::CARROT_MAX_TX_OUTPUTS - 1) + 1);
+ 
+@@ -684,7 +696,8 @@
+     const cryptonote::transaction_type tx_type,
+     const std::uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+-    const wallet2::unique_index_container &subtract_fee_from_outputs)
++    const wallet2::unique_index_container &subtract_fee_from_outputs,
++    const std::vector<crypto::key_image> &preferred_key_images)
+ {
+     const bool use_per_byte_fee = w.use_fork_rules(HF_VERSION_PER_BYTE_FEE, 0);
+     CHECK_AND_ASSERT_THROW_MES(use_per_byte_fee,
+@@ -715,7 +728,8 @@
+         subaddr_account,
+         subaddr_indices,
+         subtract_fee_from_outputs,
+-        top_block_index);
++        top_block_index,
++        preferred_key_images);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep(
+@@ -888,7 +902,8 @@
+     const std::string &asset_type,
+     const std::uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+-    const std::uint64_t top_block_index)
++    const std::uint64_t top_block_index,
++    const std::vector<crypto::key_image> &preferred_key_images)
+ {
+     wallet2::transfer_container transfers;
+     w.get_transfers(transfers, asset_type);
+@@ -911,6 +926,10 @@
+                                                     asset_type))
+           continue;
+ 
++        if (!preferred_key_images.empty()
++            && std::find(preferred_key_images.cbegin(), preferred_key_images.cend(), td.m_key_image) == preferred_key_images.cend())
++            continue;
++
+         const auto ki_it = unburned_transfers_by_key_image.find(td.m_key_image);
+         if (ki_it == unburned_transfers_by_key_image.cend())
+             continue;
+@@ -920,6 +939,9 @@
+         input_key_images.push_back(td.m_key_image);
+     }
+ 
++    CHECK_AND_ASSERT_THROW_MES(preferred_key_images.empty()
++        || input_key_images.size() == std::unordered_set<crypto::key_image>(preferred_key_images.cbegin(), preferred_key_images.cend()).size(),
++        __func__ << ": a selected coin cannot be spent now (locked, already spent or not in this account)");
+     CHECK_AND_ASSERT_THROW_MES(!input_key_images.empty(), __func__ << ": no usable transfers to sweep");
+ 
+     // More than CARROT_MAX_TX_INPUTS coins make several transactions, and each pays its own fee.  Largest
+@@ -1021,7 +1043,8 @@
+     const cryptonote::transaction_type tx_type,
+     const std::string &asset_type,
+     const std::uint32_t subaddr_account,
+-    const std::set<uint32_t> &subaddr_indices)
++    const std::set<uint32_t> &subaddr_indices,
++    const std::vector<crypto::key_image> &preferred_key_images)
+ {
+     const rct::xmr_amount fee_per_weight = w.get_base_fee(priority);
+     const rct::xmr_amount fee_quantization_mask = w.get_fee_quantization_mask();
+@@ -1044,7 +1067,8 @@
+         asset_type,
+         subaddr_account,
+         subaddr_indices,
+-        top_block_index);
++        top_block_index,
++        preferred_key_images);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
+ bool get_address_openings_x_y(
+--- a/salvium/src/wallet/tx_builder.h
++++ b/salvium/src/wallet/tx_builder.h
+@@ -85,7 +85,8 @@
+     const uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+     wallet2::unique_index_container subtract_fee_from_outputs,
+-    const std::uint64_t top_block_index);
++    const std::uint64_t top_block_index,
++    const std::vector<crypto::key_image> &preferred_key_images = {});
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_transfer(
+     wallet2 &w,
+     const std::vector<cryptonote::tx_destination_entry> &dsts,
+@@ -94,7 +95,8 @@
+     const cryptonote::transaction_type tx_type,
+     const std::uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+-    const wallet2::unique_index_container &subtract_fee_from_outputs);
++    const wallet2::unique_index_container &subtract_fee_from_outputs,
++    const std::vector<crypto::key_image> &preferred_key_images = {});
+ 
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep(
+     wallet2 &w,
+@@ -131,7 +133,8 @@
+     const std::string &asset_type,
+     const std::uint32_t subaddr_account,
+     const std::set<uint32_t> &subaddr_indices,
+-    const std::uint64_t top_block_index);
++    const std::uint64_t top_block_index,
++    const std::vector<crypto::key_image> &preferred_key_images = {});
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep_all(
+     wallet2 &w,
+     const rct::xmr_amount only_below,
+@@ -143,7 +146,8 @@
+     const cryptonote::transaction_type tx_type,
+     const std::string &asset_type,
+     const std::uint32_t subaddr_account,
+-    const std::set<uint32_t> &subaddr_indices);
++    const std::set<uint32_t> &subaddr_indices,
++    const std::vector<crypto::key_image> &preferred_key_images = {});
+ wallet2::pending_tx make_pending_carrot_tx(const carrot::CarrotTransactionProposalV1 &tx_proposal,
+     const wallet2::transfer_container &transfers,
+     const carrot::carrot_and_legacy_account &account);
+--- a/salvium/src/wallet/wallet2.cpp
++++ b/salvium/src/wallet/wallet2.cpp
+@@ -11353,7 +11353,7 @@
+     carrot::rollup_binding_tag_t rollup_binding_tag = crypto::rand<carrot::rollup_binding_tag_t>();
+     
+     uint64_t total_fee = 0;
+-    auto tx_proposals = tools::wallet::make_carrot_transaction_proposals_wallet2_transfer(*this, dsts, priority, extra, tx_type, subaddr_account, subaddr_indices, subtract_fee_from_outputs);
++    auto tx_proposals = tools::wallet::make_carrot_transaction_proposals_wallet2_transfer(*this, dsts, priority, extra, tx_type, subaddr_account, subaddr_indices, subtract_fee_from_outputs, preferred_input_list);
+     if (source_asset != "SAL1")
+     {
+       // We are creating a TOKEN TRANSFER
+@@ -12268,7 +12268,7 @@
+     carrot::rollup_binding_tag_t rollup_binding_tag = crypto::rand<carrot::rollup_binding_tag_t>();
+     
+     uint64_t total_fee = 0;
+-    auto tx_proposals = tools::wallet::make_carrot_transaction_proposals_wallet2_sweep_all(*this, below, address, is_subaddress, outputs, priority, extra, tx_type, asset_type, subaddr_account, subaddr_indices);
++    auto tx_proposals = tools::wallet::make_carrot_transaction_proposals_wallet2_sweep_all(*this, below, address, is_subaddress, outputs, priority, extra, tx_type, asset_type, subaddr_account, subaddr_indices, preferred_input_list);
+     if (asset_type != "SAL1")
+     {
+       // We are creating a TOKEN TRANSFER

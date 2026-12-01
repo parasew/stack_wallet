@@ -1,0 +1,73 @@
+--- a/salvium/src/wallet/wallet2.cpp
++++ b/salvium/src/wallet/wallet2.cpp
+@@ -2822,6 +2822,8 @@
+     MINFO("Wallet received output: asset_type=" << enote_scan_info->asset_type << ", amount=" << enote_scan_info->amount << ", txid=" << txid); 
+     td.m_pk_index = enote_scan_info->main_tx_pubkey_index;
+     td.m_subaddr_index = subaddr_index_cn;
++    // keep the lookahead beyond the highest subaddress that has received something
++    expand_subaddresses(subaddr_index_cn);
+     td.m_mask = enote_scan_info->amount_blinding_factor;
+     td.m_recovered_spend_pubkey = enote_scan_info->address_spend_pubkey;
+     td.m_rct = tx.version >= 2;
+@@ -3661,9 +3663,11 @@
+     }
+   }; //tx_scan_job
+ 
+-  // create tx scanning jobs for all relevant tx outputs in all blocks
+-  size_t i = 0;
+-  size_t tx_output_idx = 0;
++  // create tx scanning jobs for all relevant tx outputs in all blocks from first_block on
++  const auto scan_blocks_from = [&](const size_t first_block, const size_t first_output_idx)
++  {
++  size_t i = first_block;
++  size_t tx_output_idx = first_output_idx;
+   while (i < blocks.size()) {
+     tools::threadpool::waiter scan_blocks_waiter(tpool);
+     for (size_t j = 0; j < 10; ++j)
+@@ -3702,11 +3706,23 @@
+     }
+     i+=10;
+   }
++  }; //scan_blocks_from
++
++  // A payment can widen the set of known subaddresses.  The blocks of this batch that are not
++  // processed yet were scanned with the old set.
++  const auto count_subaddresses = [this]() {
++    size_t n = 0;
++    for (const auto &account_labels : m_subaddress_labels)
++      n += account_labels.size();
++    return n;
++  };
++  size_t scanned_subaddresses = count_subaddresses();
++  scan_blocks_from(0, 0);
+ 
+   // Start processing blockchain entries with scanned outputs
+   size_t current_index = start_height;
+-  tx_output_idx = 0;
+-  for (i = 0; i < blocks.size(); ++i)
++  size_t tx_output_idx = 0;
++  for (size_t i = 0; i < blocks.size(); ++i)
+   {
+     const crypto::hash &bl_id = parsed_blocks[i].hash;
+     const cryptonote::block &bl = parsed_blocks[i].block;
+@@ -3715,6 +3731,20 @@
+     for (const cryptonote::transaction &tx : parsed_blocks.at(i).txes)
+       n_block_outputs += tx.vout.size();
+     n_block_outputs += bl.protocol_tx.vout.size();
++
++    // Widen the set for everything this block pays to the wallet before the block is processed, and
++    // scan again from this block while the set grows: a second payment in the same block, or in the
++    // same transaction, may lie beyond the old set.
++    for (;;)
++    {
++      for (size_t o = tx_output_idx; o < tx_output_idx + n_block_outputs; ++o)
++        if (enote_scan_infos[o] && enote_scan_infos[o]->subaddr_index)
++          expand_subaddresses({enote_scan_infos[o]->subaddr_index->index.major, enote_scan_infos[o]->subaddr_index->index.minor});
++      if (count_subaddresses() == scanned_subaddresses)
++        break;
++      scanned_subaddresses = count_subaddresses();
++      scan_blocks_from(i, tx_output_idx);
++    }
+     const epee::span<const std::optional<wallet::enote_view_incoming_scan_info_t>> enote_scan_infos_span(
+       enote_scan_infos.data() + tx_output_idx, n_block_outputs);
+     const epee::span<const std::optional<crypto::key_image>> output_key_images_span(

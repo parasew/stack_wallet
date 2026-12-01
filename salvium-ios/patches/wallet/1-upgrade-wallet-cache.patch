@@ -1,0 +1,190 @@
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -749,6 +749,11 @@
+         m_wallet->set_ring_database(get_default_ringdb_path(m_wallet->nettype()));
+         m_wallet->load(path, password);
+ 
++        // The cache was there but could not be read and has been dropped: rebuild it from the restore
++        // height in the .keys file, as for a missing cache.
++        if (m_wallet->force_rescan())
++            m_rebuildWalletCache = true;
++
+         m_password = password;
+     } catch (const std::exception &e) {
+         LOG_ERROR("Error opening wallet: " << e.what());
+@@ -836,7 +841,7 @@
+         if (store) {
+             // Do not store wallet with invalid status
+             // Status Critical refers to errors on opening or creating wallets.
+-            if (status() != Status_Critical)
++            if (status() != Status_Critical && !m_wallet->cache_load_incomplete())
+                 m_wallet->store();
+             else
+                 LOG_ERROR("Status_Critical - not saving wallet");
+--- a/salvium/src/wallet/wallet2.cpp
++++ b/salvium/src/wallet/wallet2.cpp
+@@ -6947,7 +6947,17 @@
+ 
+   //keys loaded ok!
+   //try to load wallet cache. but even if we failed, it is not big problem
+-  load_wallet_cache(use_fs, cache_buf);
++  try
++  {
++    load_wallet_cache(use_fs, cache_buf);
++  }
++  catch (...)
++  {
++    // do not keep the .keys file locked (on Windows the lock keeps out this process as well)
++    if (use_fs)
++      unlock_keys_file();
++    throw;
++  }
+ 
+   // Wallets used to wipe, but not erase, old unused multisig key info, which lead to huge memory leaks.
+   // Here we erase these multisig keys if they're zero'd out to free up space.
+@@ -7022,6 +7032,16 @@
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
+ {
++  // stays set if this function is left by an exception: such an object must never be stored
++  m_cache_load_incomplete = true;
++  // a copy that replaces no earlier one; copy_file throws, and so fails the open, if it cannot be made
++  const auto keep_copy = [this]() {
++    const std::string base = m_wallet_file + ".unreadable-" + std::to_string(time(nullptr));
++    std::string name = base;
++    for (int n = 2; boost::filesystem::exists(name); ++n)
++      name = base + "-" + std::to_string(n);
++    tools::copy_file(m_wallet_file, name);
++  };
+   boost::system::error_code e;
+   bool cache_missing = use_fs ? (!boost::filesystem::exists(m_wallet_file, e) || e) : cache_buf.empty();
+   if (cache_missing)
+@@ -7056,22 +7076,35 @@
+         try {
+           bool loaded = false;
+ 
+-          try
++          // the current layout first, then the one written before 1.1.2
++          auto layout_reset = epee::misc_utils::create_scope_leave_handler([]() {
++            transfer_details::legacy_cache_layout() = false;
++          });
++          for (const bool legacy : {false, true})
+           {
+-            binary_archive<false> ar{epee::strspan<std::uint8_t>(cache_data)};
+-            if (::serialization::serialize(ar, *this))
+-              if (::serialization::check_stream_state(ar))
+-                loaded = true;
+-            if (!loaded)
++            if (loaded)
++              break;
++            transfer_details::legacy_cache_layout() = legacy;
++            try
+             {
+               binary_archive<false> ar{epee::strspan<std::uint8_t>(cache_data)};
+-              ar.enable_varint_bug_backward_compatibility();
+               if (::serialization::serialize(ar, *this))
+                 if (::serialization::check_stream_state(ar))
+                   loaded = true;
++              if (!loaded)
++              {
++                binary_archive<false> ar{epee::strspan<std::uint8_t>(cache_data)};
++                ar.enable_varint_bug_backward_compatibility();
++                if (::serialization::serialize(ar, *this))
++                  if (::serialization::check_stream_state(ar))
++                    loaded = true;
++              }
++              if (loaded && legacy)
++                LOG_PRINT_L0("Read a wallet cache in the layout used before 1.1.2");
+             }
++            catch(...) { }
+           }
+-          catch(...) { }
++          transfer_details::legacy_cache_layout() = false;
+ 
+           if (!loaded)
+           {
+@@ -7151,9 +7184,15 @@
+           error::wallet_files_doesnt_correspond, m_keys_file, m_wallet_file);
+       }
+     }
++    catch (const error::file_read_error &)
++    {
++      throw;
++    }
+     catch (const std::exception &ex)
+     {
+       LOG_PRINT_L0("Failed to load wallet cache \"" << m_wallet_file << "\": " << ex.what() << "; starting with empty cache");
++      if (use_fs)
++        keep_copy();
+       clear();
+       m_account_public_address = m_account.get_keys().m_account_address;
+       m_force_rescan = true;
+@@ -7161,11 +7200,14 @@
+     catch (...)
+     {
+       LOG_PRINT_L0("Failed to load wallet cache \"" << m_wallet_file << "\": unknown exception; starting with empty cache");
++      if (use_fs)
++        keep_copy();
+       clear();
+       m_account_public_address = m_account.get_keys().m_account_address;
+       m_force_rescan = true;
+     }
+   }
++  m_cache_load_incomplete = false;
+ }
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::process_background_cache_on_open()
+@@ -7291,6 +7333,9 @@
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::store_to(const std::string &path, const epee::wipeable_string &password, bool force_rewrite_keys)
+ {
++  THROW_WALLET_EXCEPTION_IF(m_cache_load_incomplete, error::wallet_internal_error,
++    "The wallet cache was not loaded completely; refusing to store over it");
++
+   trim_hashchain();
+ 
+   const bool had_old_wallet_files = !m_wallet_file.empty();
+--- a/salvium/src/wallet/wallet2.h
++++ b/salvium/src/wallet/wallet2.h
+@@ -420,6 +420,10 @@
+         return false;
+       }
+ 
++      // Caches written before 1.1.2 have no fields after asset_type; both layouts carry the same
++      // cache version.  load_wallet_cache() sets this while it reads such a cache.
++      static bool &legacy_cache_layout() { static thread_local bool legacy = false; return legacy; }
++
+       BEGIN_SERIALIZE_OBJECT()
+         FIELD(m_block_height)
+         FIELD(m_tx)
+@@ -444,6 +448,14 @@
+         FIELD(m_multisig_info)
+         FIELD(m_uses)
+         FIELD(asset_type)
++        if (!W && legacy_cache_layout())
++        {
++          m_recovered_spend_pubkey = crypto::null_pkey;
++          m_sa_proof_ok = false;
++          m_return_payment_change_index = 0xff;
++          m_return_payment_change_key = crypto::null_pkey;
++          return ar.good();
++        }
+         FIELD(m_recovered_spend_pubkey)
+         FIELD(m_sa_proof_ok)
+         FIELD(m_return_payment_change_index)
+@@ -1630,6 +1642,7 @@
+     bool auto_refresh() const { return m_auto_refresh; }
+     void auto_refresh(bool r) { m_auto_refresh = r; }
+     bool force_rescan() const { return m_force_rescan; }
++    bool cache_load_incomplete() const { return m_cache_load_incomplete; }
+     void force_rescan(bool r) { m_force_rescan = r; }
+     AskPasswordType ask_password() const { return m_ask_password; }
+     void ask_password(AskPasswordType ask) { m_ask_password = ask; }
+@@ -2290,6 +2303,7 @@
+     RefreshType m_refresh_type;
+     bool m_auto_refresh;
+     bool m_force_rescan = false;
++    bool m_cache_load_incomplete = false;
+     bool m_first_refresh_done;
+     uint64_t m_refresh_from_block_height;
+     // If m_refresh_from_block_height is explicitly set to zero we need this to differentiate it from the case that

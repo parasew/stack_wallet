@@ -1,0 +1,12 @@
+diff --git a/salvium_libwallet2_api_c/CMakeLists.txt b/salvium_libwallet2_api_c/CMakeLists.txt
+index afc2bf4..39607d9 100644
+--- a/salvium_libwallet2_api_c/CMakeLists.txt
++++ b/salvium_libwallet2_api_c/CMakeLists.txt
+@@ -171,6 +171,7 @@ endif()
+ #                        ${EXTRA_LIBS_WOWNEROSEED}
+ #                        ${EXTRA_LIBS_ANDROID}")
+ 
++find_package(Boost CONFIG REQUIRED COMPONENTS filesystem thread date_time chrono regex serialization program_options OPTIONAL_COMPONENTS locale)
+ target_link_libraries(  wallet2_api_c
+ 
+                         ${WALLET_TARGETS}

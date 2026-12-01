@@ -1,0 +1,209 @@
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -2282,8 +2282,16 @@
+                     dsts.push_back(de);
+                 } else {
+                     if (subaddr_indices.empty()) {
+-                        for (uint32_t index = 0; index < m_wallet->get_num_subaddresses(subaddr_account); ++index)
+-                            subaddr_indices.insert(index);
++                        if (converted_tx_type == cryptonote::transaction_type::AUDIT) {
++                            // audit transactions take one registered subaddress at a time (below)
++                            for (uint32_t index = 0; index < m_wallet->get_num_subaddresses(subaddr_account); ++index)
++                                subaddr_indices.insert(index);
++                        } else {
++                            // every subaddress that holds unspent funds, registered or not.  The set must be
++                            // explicit: before Carrot an empty set means one subaddress picked at random.
++                            for (const auto &entry : m_wallet->unlocked_balance_per_subaddress(subaddr_account, asset_type, true))
++                                subaddr_indices.insert(entry.first);
++                        }
+                     }
+                 }
+             }
+@@ -2356,6 +2364,11 @@
+               transaction->m_pending_tx = m_wallet->create_transactions_2(dsts, asset_type, asset_type, converted_tx_type, fake_outs_count, 0 /* unlock_time */,
+                                                                           adjusted_priority,
+                                                                           extra, subaddr_account, subaddr_indices, preferred_input_list);
++            } else if (converted_tx_type != cryptonote::transaction_type::AUDIT) {
++              // one call for the whole account: any failure fails the whole sweep
++              transaction->m_pending_tx = m_wallet->create_transactions_all(0, converted_tx_type, asset_type, info.address, info.is_subaddress,
++                                                                            1, fake_outs_count, 0 /* unlock_time */, adjusted_priority,
++                                                                            extra, subaddr_account, subaddr_indices, preferred_input_list);
+             } else {
+               std::vector<tools::wallet2::pending_tx> m_pending_txs;
+               for (const auto subaddr_index : subaddr_indices) {
+@@ -2401,6 +2414,9 @@
+                 transaction->m_pending_tx = tx_set.m_ptx;
+                 transaction->m_signers = tx_set.m_signers;
+             }
++
++            if (!amount && transaction->m_pending_tx.empty())
++                setStatusError(tr("no unlocked funds to send"));
+         } catch (const tools::error::daemon_busy&) {
+             // TODO: make it translatable with "tr"?
+             setStatusError(tr("daemon is busy. Please try again later."));
+--- a/salvium/src/wallet/tx_builder.cpp
++++ b/salvium/src/wallet/tx_builder.cpp
+@@ -728,7 +728,8 @@
+     const rct::xmr_amount fee_quantization_mask,
+     const std::vector<uint8_t> &extra,
+     const cryptonote::transaction_type tx_type,
+-    const std::uint64_t top_block_index)
++    const std::uint64_t top_block_index,
++    const std::vector<std::size_t> &group_sizes)
+ {
+     const size_t n_inputs = input_key_images.size();
+     CARROT_CHECK_AND_THROW(n_inputs, carrot::too_few_inputs, "no key images provided");
+@@ -797,7 +798,7 @@
+         carrot::too_many_outputs, "too many *outgoing* sweep destinations per tx, we also need 1 self-send output");
+ 
+     // make `n_txs` tx proposals with `n_output` payment proposals each
+-    const size_t n_txs = div_ceil<size_t>(n_inputs, carrot::CARROT_MAX_TX_INPUTS);
++    const size_t n_txs = group_sizes.empty() ? div_ceil<size_t>(n_inputs, carrot::CARROT_MAX_TX_INPUTS) : group_sizes.size();
+     std::vector<carrot::CarrotTransactionProposalV1> tx_proposals(n_txs);
+     size_t ki_idx = 0;
+     for (carrot::CarrotTransactionProposalV1 &tx_proposal : tx_proposals)
+@@ -807,7 +808,11 @@
+             selfsend_payment_proposals.back().proposal.enote_type = carrot::CarrotEnoteType::CHANGE;
+ 
+         // collect inputs for this tx
+-        const size_t ki_idx_end = std::min<size_t>(n_inputs, ki_idx + carrot::CARROT_MAX_TX_INPUTS);
++        const size_t group_size = group_sizes.empty() ? size_t(carrot::CARROT_MAX_TX_INPUTS)
++            : group_sizes.at(&tx_proposal - tx_proposals.data());
++        CHECK_AND_ASSERT_THROW_MES(group_size >= 1 && group_size <= carrot::CARROT_MAX_TX_INPUTS,
++            __func__ << ": bad group size");
++        const size_t ki_idx_end = std::min<size_t>(n_inputs, ki_idx + group_size);
+         std::vector<carrot::CarrotSelectedInput> selected_inputs;
+         selected_inputs.reserve(n_inputs - ki_idx_end);
+         for (; ki_idx < ki_idx_end; ++ki_idx)
+@@ -917,6 +922,80 @@
+ 
+     CHECK_AND_ASSERT_THROW_MES(!input_key_images.empty(), __func__ << ": no usable transfers to sweep");
+ 
++    // More than CARROT_MAX_TX_INPUTS coins make several transactions, and each pays its own fee.  Largest
++    // first, a coin worth more than the fee its input adds goes to the poorest group with room; one worth
++    // less goes to the richest.
++    std::vector<std::size_t> group_sizes;
++    const size_t n_candidates = input_key_images.size();
++    if (n_candidates > carrot::CARROT_MAX_TX_INPUTS)
++    {
++        // outputs of one transaction: the destinations plus the change the sweep builder adds
++        const auto fee_for = [&](const size_t n_ins) {
++            return carrot::get_carrot_tx_fee(n_ins, n_dests_per_tx + 1, extra.size(), fee_per_weight, fee_quantization_mask);
++        };
++        const auto amount_of = [&](const crypto::key_image &ki) {
++            return transfers.at(unburned_transfers_by_key_image.at(ki)).amount();
++        };
++        const std::vector<crypto::key_image> received_order = input_key_images;
++        const rct::xmr_amount input_fee = fee_for(2) - fee_for(1);
++
++        std::vector<std::pair<rct::xmr_amount, crypto::key_image>> by_amount;
++        by_amount.reserve(n_candidates);
++        for (const crypto::key_image &ki : input_key_images)
++            by_amount.emplace_back(amount_of(ki), ki);
++        std::stable_sort(by_amount.begin(), by_amount.end(),
++            [](const auto &a, const auto &b) { return a.first > b.first; });
++
++        const size_t n_groups = (n_candidates + carrot::CARROT_MAX_TX_INPUTS - 1) / carrot::CARROT_MAX_TX_INPUTS;
++        std::vector<std::vector<crypto::key_image>> groups(n_groups);
++        std::vector<boost::multiprecision::int128_t> surplus(n_groups, 0);
++        for (const auto &coin : by_amount)
++        {
++            const bool pays_for_itself = coin.first > input_fee;
++            size_t best = n_groups;
++            for (size_t g = 0; g < n_groups; ++g)
++            {
++                if (groups[g].size() >= carrot::CARROT_MAX_TX_INPUTS)
++                    continue;
++                if (best == n_groups || (pays_for_itself ? surplus[g] < surplus[best] : surplus[g] > surplus[best]))
++                    best = g;
++            }
++            CHECK_AND_ASSERT_THROW_MES(best < n_groups, __func__ << ": no room left in any group");
++            groups[best].push_back(coin.second);
++            surplus[best] += boost::multiprecision::int128_t(coin.first) - input_fee;
++        }
++
++        input_key_images.clear();
++        for (const auto &group : groups)
++        {
++            // none is empty: there are more coins than n_groups - 1 full groups can hold
++            group_sizes.push_back(group.size());
++            input_key_images.insert(input_key_images.end(), group.begin(), group.end());
++        }
++
++        // Never do worse than cutting in the order received: if a group cannot pay its fee and every
++        // transaction of that plain cut can, take the plain cut.
++        const auto all_pay = [&](const std::vector<crypto::key_image> &kis, const std::vector<std::size_t> &sizes) {
++            size_t k = 0;
++            for (const std::size_t size : sizes)
++            {
++                boost::multiprecision::int128_t sum = 0;
++                for (size_t i = 0; i < size; ++i, ++k)
++                    sum += amount_of(kis.at(k));
++                if (sum <= fee_for(size))
++                    return false;
++            }
++            return true;
++        };
++        std::vector<std::size_t> plain_sizes(n_groups, carrot::CARROT_MAX_TX_INPUTS);
++        plain_sizes.back() = n_candidates - (n_groups - 1) * carrot::CARROT_MAX_TX_INPUTS;
++        if (!all_pay(input_key_images, group_sizes) && all_pay(received_order, plain_sizes))
++        {
++            input_key_images = received_order;
++            group_sizes = plain_sizes;
++        }
++    }
++
+     return make_carrot_transaction_proposals_wallet2_sweep(
+         w,
+         input_key_images,
+@@ -927,7 +1006,8 @@
+         fee_quantization_mask,
+         extra,
+         tx_type,
+-        top_block_index);
++        top_block_index,
++        group_sizes);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep_all(
+--- a/salvium/src/wallet/tx_builder.h
++++ b/salvium/src/wallet/tx_builder.h
+@@ -106,7 +106,8 @@
+     const rct::xmr_amount fee_quantization_mask,
+     const std::vector<uint8_t> &extra,
+     const cryptonote::transaction_type tx_type,
+-    const std::uint64_t top_block_index);
++    const std::uint64_t top_block_index,
++    const std::vector<std::size_t> &group_sizes = {});
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep(
+     wallet2 &w,
+     const std::vector<crypto::key_image> &input_key_images,
+--- a/salvium/src/carrot_impl/tx_proposal_utils.cpp
++++ b/salvium/src/carrot_impl/tx_proposal_utils.cpp
+@@ -127,6 +127,13 @@
+     return calculate_fee_from_weight_carrot(base_fee, estimated_tx_weight, fee_quantization_mask);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
++rct::xmr_amount get_carrot_tx_fee(const std::size_t n_inputs, const std::size_t n_outputs, const std::size_t extra_size,
++    const rct::xmr_amount fee_per_weight, const rct::xmr_amount fee_quantization_mask)
++{
++    return estimate_fee_carrot(n_inputs, 15, n_outputs, get_carrot_default_tx_extra_size(n_outputs) + extra_size,
++        true, true, true, true, fee_per_weight, fee_quantization_mask);
++}
++//-------------------------------------------------------------------------------------------------------------------
+ //-------------------------------------------------------------------------------------------------------------------
+ static void append_additional_payment_proposal_if_necessary(
+     std::vector<CarrotPaymentProposalV1>& normal_payment_proposals_inout,
+--- a/salvium/src/carrot_impl/tx_proposal_utils.h
++++ b/salvium/src/carrot_impl/tx_proposal_utils.h
+@@ -74,6 +74,10 @@
+ 
+ std::uint64_t get_carrot_default_tx_extra_size(const std::size_t n_outputs);
+ 
++// the fee of a transaction with this many inputs and outputs, as make_carrot_transaction_proposal_v1 charges it
++rct::xmr_amount get_carrot_tx_fee(const std::size_t n_inputs, const std::size_t n_outputs, const std::size_t extra_size,
++    const rct::xmr_amount fee_per_weight, const rct::xmr_amount fee_quantization_mask);
++
+ static inline std::size_t get_fcmppp_tx_weight(const std::size_t num_inputs,
+     const std::size_t num_outputs,
+     const std::size_t tx_extra_size)

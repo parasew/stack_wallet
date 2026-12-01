@@ -1,0 +1,73 @@
+name: salvium-ios-library
+
+on:
+  push:
+    branches: [ci/salvium-ios]
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: iOS device library
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # the Xcode version that monero_c's own CI uses for iOS
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
+      - name: Install build tools
+        run: |
+          brew uninstall --ignore-dependencies cmake || true
+          brew install cmake ccache autoconf automake libtool pkg-config
+
+      - name: Prepare and verify the sources
+        run: bash salvium-ios/prepare.sh "$RUNNER_TEMP/work"
+
+      # Dependencies are built from their pinned source archives.  DEPENDS_UNTRUSTED_FAST_BUILDS,
+      # which downloads prebuilt dependencies, is deliberately not set.
+      - name: Build
+        working-directory: ${{ runner.temp }}/work/monero_c
+        run: |
+          sed -i '' "s#-DUSE_DEVICE_TREZOR=OFF #-DUSE_DEVICE_TREZOR=OFF -DSODIUM_LIBRARY=\$PWD/../../../contrib/depends/\${HOST_ABI}/lib/libsodium.a -DSODIUM_INCLUDE_PATH=\$PWD/../../../contrib/depends/\${HOST_ABI}/include #" build_single.sh
+          ./build_single.sh salvium aarch64-apple-ios -j"$(sysctl -n hw.logicalcpu)"
+
+      - name: Check the library
+        working-directory: ${{ runner.temp }}/work/monero_c/release/salvium
+        run: |
+          out="$RUNNER_TEMP/out"; mkdir -p "$out"
+          cp aarch64-apple-ios_libwallet2_api_c.dylib.xz "$out/"
+          xz -dc "$out/aarch64-apple-ios_libwallet2_api_c.dylib.xz" > "$RUNNER_TEMP/lib.dylib"
+          {
+            echo "commit $GITHUB_SHA"
+            xcodebuild -version | tr '\n' ' '; echo
+            echo "sha256 $(shasum -a 256 "$RUNNER_TEMP/lib.dylib" | cut -d' ' -f1)"
+            file -b "$RUNNER_TEMP/lib.dylib"
+            otool -l "$RUNNER_TEMP/lib.dylib" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | grep -E 'platform|minos|version|sdk'
+            echo "exported SALVIUM_ names: $(nm -gU "$RUNNER_TEMP/lib.dylib" | grep -c ' _SALVIUM_')"
+            echo "reads old wallet caches: $(strings -a "$RUNNER_TEMP/lib.dylib" | grep -c 'layout used before 1.1.2')"
+            echo "refuses to store after a failed load: $(strings -a "$RUNNER_TEMP/lib.dylib" | grep -c 'refusing to store over it')"
+          } | tee "$out/build-info.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: salvium-ios-arm64
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Keep the tree list if preparing failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-tree-list
+          path: ${{ runner.temp }}/work/prepared-tree.list
+          retention-days: 3
+          if-no-files-found: ignore

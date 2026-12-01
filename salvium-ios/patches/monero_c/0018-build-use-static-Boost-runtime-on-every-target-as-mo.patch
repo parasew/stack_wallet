@@ -1,0 +1,32 @@
+From ce720eb65da085c7fe974ba3fab2f9db73b26c63 Mon Sep 17 00:00:00 2001
+From: parasew <9727+parasew@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:09:14 +0100
+Subject: [PATCH] build: use static Boost runtime on every target, as monero_c
+ depends builds it
+
+---
+ CMakeLists.txt | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 97b1f2692..1bc2dd5d9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1083,11 +1083,9 @@ if(STATIC)
+   endif()
+ 
+   set(Boost_USE_STATIC_LIBS ON)
+-  if(MINGW)
+-    set(Boost_USE_STATIC_RUNTIME ON)
+-  else()
+-    set(Boost_USE_STATIC_RUNTIME OFF)
+-  endif()
++  # monero_c's depends builds Boost with runtime-link=static on every target (as Salvium 1.1.1b
++  # expected). BoostConfig rejects those libraries unless this is ON.
++  set(Boost_USE_STATIC_RUNTIME ON)
+ endif()
+ 
+ find_package(Boost 1.58 CONFIG QUIET REQUIRED)
+-- 
+2.56.0
+

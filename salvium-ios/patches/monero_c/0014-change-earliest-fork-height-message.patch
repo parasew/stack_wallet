@@ -1,0 +1,25 @@
+From 345a7ded26efc582a6d1a55fb4206252af1d5cf3 Mon Sep 17 00:00:00 2001
+From: Czarek Nakamoto <cyjan@mrcyjanek.net>
+Date: Wed, 29 Jan 2025 16:13:28 +0100
+Subject: [PATCH 14/17] change earliest fork height message
+
+---
+ src/wallet/wallet2.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 1076e0ac..9865ae30 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -13107,7 +13107,7 @@ bool wallet2::use_fork_rules(uint8_t version, int64_t early_blocks)
+   boost::optional<std::string> result = m_node_rpc_proxy.get_height(height);
+   THROW_WALLET_EXCEPTION_IF(result, error::wallet_internal_error, "Failed to get height");
+   result = m_node_rpc_proxy.get_earliest_height(version, earliest_height);
+-  THROW_WALLET_EXCEPTION_IF(result, error::wallet_internal_error, "Failed to get earliest fork height");
++  THROW_WALLET_EXCEPTION_IF(result, error::wallet_internal_error, "Failed to get earliest fork height. Please check your connection and/or switch node you are connected to currently.");
+ 
+   bool close_enough = (int64_t)height >= (int64_t)earliest_height - early_blocks && earliest_height != std::numeric_limits<uint64_t>::max(); // start using the rules that many blocks beforehand
+   if (close_enough)
+-- 
+2.56.1
+

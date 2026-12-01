@@ -1,0 +1,29 @@
+--- a/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
++++ b/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
+@@ -80,7 +80,7 @@
+ const char* vectorToString(const std::vector<std::string>& vec, const std::string separator) {
+     // Check if the vector is empty
+     if (vec.empty()) {
+-        return "";
++        return strdup("");
+     }
+ 
+     // Concatenate all strings in the vector
+@@ -171,7 +171,7 @@
+ const char* vectorToString(const std::vector<std::set<uint32_t>>& vec, const std::string separator) {
+     // Check if the vector is empty
+     if (vec.empty()) {
+-        return "";
++        return strdup("");
+     }
+ 
+     // Use a stringstream to concatenate sets with commas and individual elements with spaces
+@@ -203,7 +203,7 @@
+ const char* vectorToString(const std::set<uint32_t>& intSet, const std::string separator) {
+     // Check if the set is empty
+     if (intSet.empty()) {
+-        return "";
++        return strdup("");
+     }
+ 
+     // Use a stringstream to concatenate elements with commas
