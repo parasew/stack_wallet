@@ -1,4 +1,4 @@
-name: iOS simulator test (temporary, fork only)
+name: "iOS simulator test (temporary): Intel"
 
 # Question: which iOS *simulator* builds of current staging work, and does the
 # Podfile block of upstream PR 1433 (`EXCLUDED_ARCHS[sdk=iphonesimulator*] =
@@ -22,27 +22,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Apple Silicon, Xcode 26.6 (first run covered campfire and stack_wallet
-          # for "staging" and "block")
-          - {runner: macos-latest, app: stack_duo, variant: staging}
-          - {runner: macos-latest, app: stack_duo, variant: block}
-          - {runner: macos-latest, app: campfire, variant: pr1433}
-          - {runner: macos-latest, app: stack_wallet, variant: pr1433}
-          - {runner: macos-latest, app: stack_duo, variant: pr1433}
-          # Apple Silicon, Xcode 27
-          - {runner: xcode-27, app: campfire, variant: staging}
-          - {runner: xcode-27, app: stack_wallet, variant: staging}
-          - {runner: xcode-27, app: stack_duo, variant: staging}
-          - {runner: xcode-27, app: campfire, variant: block}
-          - {runner: xcode-27, app: stack_wallet, variant: pr1433}
-          - {runner: xcode-27, app: stack_duo, variant: pr1433}
-          # Intel
-          - {runner: macos-26-intel, app: campfire, variant: staging}
-          - {runner: macos-26-intel, app: stack_wallet, variant: staging}
-          - {runner: macos-26-intel, app: stack_duo, variant: staging}
-          - {runner: macos-26-intel, app: campfire, variant: block}
-          - {runner: macos-26-intel, app: stack_wallet, variant: block}
-          - {runner: macos-26-intel, app: stack_duo, variant: block}
+          - {runner: macos-26-intel, xcode: '', app: campfire, variant: staging}
+          - {runner: macos-26-intel, xcode: '', app: stack_wallet, variant: staging}
+          - {runner: macos-26-intel, xcode: '', app: stack_duo, variant: staging}
+          - {runner: macos-26-intel, xcode: '', app: campfire, variant: block}
+          - {runner: macos-26-intel, xcode: '', app: stack_wallet, variant: block}
+          - {runner: macos-26-intel, xcode: '', app: stack_duo, variant: block}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -74,6 +59,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.24.13'
+
+      - name: Select Xcode
+        if: ${{ matrix.xcode != '' }}
+        run: |
+          X=$(ls -d /Applications/Xcode_${{ matrix.xcode }}*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; else echo "no Xcode ${{ matrix.xcode }} app found, using the default"; fi
+          ls -d /Applications/Xcode*.app
 
       - name: Host info
         run: |
