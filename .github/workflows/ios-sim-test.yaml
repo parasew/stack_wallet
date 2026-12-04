@@ -1,0 +1,121 @@
+name: iOS simulator test (temporary, fork only)
+
+# Question: does an Apple Silicon iOS *simulator* build work on current staging
+# without the Podfile block `EXCLUDED_ARCHS[sdk=iphonesimulator*] = i386 x86_64`
+# (the block from upstream PR 1433)? Each app is built twice: as on staging
+# ("fix: false") and with the block added ("fix: true").
+on:
+  push:
+    branches: [ci/ios-sim-podfile]
+  workflow_dispatch:
+
+jobs:
+  sim:
+    name: ${{ matrix.app }} podfile-block=${{ matrix.fix }}
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [campfire, stack_wallet]
+        fix: [false, true]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.2'
+          channel: 'stable'
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.13'
+
+      - name: Host info
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          xcrun simctl list runtimes | head -8
+          git log -1 --format='%H %ad %s' --date=short
+
+      - name: Configure app
+        run: |
+          cd scripts
+          bash prebuild.sh
+          echo "yes" | ./build_app.sh -v 0.0.0-simtest -b 1 -p ios -a "${{ matrix.app }}" -d -s
+
+      - name: Get dependencies
+        run: |
+          flutter pub get
+          dart tool/check_native_overrides.dart "${{ matrix.app }}"
+
+      - name: Add the Podfile block
+        if: ${{ matrix.fix }}
+        run: |
+          python3 - <<'PY'
+          p = 'ios/Podfile'
+          s = open(p).read()
+          needle = "    flutter_additional_ios_build_settings(target)\n"
+          add = needle + (
+              "    target.build_configurations.each do |config|\n"
+              "      config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386 x86_64'\n"
+              "    end\n"
+          )
+          assert needle in s
+          open(p, 'w').write(s.replace(needle, add, 1))
+          PY
+
+      - name: Podfile post_install as built
+        run: sed -n '/post_install/,$p' ios/Podfile
+
+      - name: Build for the simulator
+        run: |
+          set -o pipefail
+          flutter build ios --simulator --debug --no-codesign 2>&1 | tee build.log
+
+      - name: Inspect the app
+        if: ${{ always() }}
+        run: |
+          APP=build/ios/iphonesimulator/Runner.app
+          ls "$APP" | head -30
+          echo "bundle id: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          for f in "$APP"/Runner "$APP"/Runner.debug.dylib "$APP"/Frameworks/*.framework/*; do
+            [ -f "$f" ] && echo "$(basename "$f"): $(lipo -archs "$f" 2>&1 | head -1)"
+          done | sort | uniq -c | sort -rn | head -40
+          grep -ciE 'invalid character in Bundle Identifier' build.log || true
+
+      - name: Run in the simulator
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          APP=build/ios/iphonesimulator/Runner.app
+          [ -d "$APP" ] || { echo "no app was built"; exit 1; }
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          UDID=$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "device $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$BID"
+          sleep 45
+          echo "--- running processes of the app:"
+          xcrun simctl spawn "$UDID" launchctl list | grep -i "$BID" || echo "NOT RUNNING"
+          xcrun simctl io "$UDID" screenshot sim.png || true
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | head
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: sim-${{ matrix.app }}-fix-${{ matrix.fix }}
+          path: |
+            build.log
+            sim.png
+          if-no-files-found: ignore
